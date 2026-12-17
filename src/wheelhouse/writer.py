@@ -23,6 +23,7 @@ from iPodDB.library import (
     SourceFile,
     Track,
     TrackMetadata,
+    WritePhase,
     WriteResources,
     WriteTarget,
     prepared_audio,
@@ -30,6 +31,7 @@ from iPodDB.library import (
 )
 from iOpenPod.app.media.music_paths import MusicPathAllocator
 
+from wheelhouse import interrupt
 from wheelhouse.navidrome import NavidromeClient
 from wheelhouse.publish import atomic_write
 
@@ -62,6 +64,28 @@ _KIND_MEDIA_TYPES: dict[str, tuple[MediaType, ...]] = {
     "tv_show":     (MediaType.TV_SHOW,),
     "music_video": (MediaType.MUSIC_VIDEO,),
 }
+
+# Reports database-commit progress as (step, total_steps, label); *step* is
+# 0-based and names the step now starting. Steps may be skipped (no artwork,
+# no signing) and restart once if the ArtworkDB has to be rebuilt.
+CommitProgress = Callable[[int, int, str], None]
+
+# Every step a commit can pass through, in order. The WritePhase entries are
+# iPodDB's own checkpoints inside prepare(); the rest are wheelhouse's I/O.
+_COMMIT_STEPS: tuple[tuple[str, str], ...] = (
+    ("read", "Reading existing artwork"),
+    ("plan", "Planning changes"),
+    (WritePhase.VALIDATION, "Validating"),
+    (WritePhase.RESOURCES, "Checking media files"),
+    (WritePhase.RECONCILIATION, "Reconciling tracks"),
+    (WritePhase.ARTWORK, "Encoding artwork"),
+    (WritePhase.SERIALIZATION, "Building database"),
+    (WritePhase.SIGNING, "Signing database"),
+    (WritePhase.VERIFICATION, "Verifying database"),
+    ("write", "Writing database to iPod"),
+    ("reload", "Re-reading database"),
+)
+_COMMIT_STEP_INDEX = {key: i for i, (key, _) in enumerate(_COMMIT_STEPS)}
 
 
 def ipod_title(song: dict) -> str:
@@ -189,6 +213,8 @@ def add_tracks(
     *,
     on_progress: Callable[[int, str], None] | None = None,
     cache_dir: Path | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    on_commit: CommitProgress | None = None,
 ) -> tuple[IPodLibrary, list[tuple[str, str]]]:
     """Download *songs* from Navidrome, copy to iPod, update iTunes database.
 
@@ -197,6 +223,8 @@ def add_tracks(
     On any failure, already-written iPod audio files are deleted before
     re-raising, but the *local download cache* (if ``cache_dir`` is given) is
     preserved so a retry only has to re-run the commit, not re-download audio.
+    When *should_stop* returns True the loop ends after the current song and
+    the songs copied so far are committed, so a clean stop orphans nothing.
     """
     occupied = [t.metadata.location for t in lib.snapshot.tracks if t.metadata.location]
     allocator = MusicPathAllocator(
@@ -215,9 +243,12 @@ def add_tracks(
     files_written: list[Path] = []
     cover_id_to_artwork_id: dict[str, int] = {}
     cached_songs: list[dict] = []
+    committed = False
 
     try:
         for i, song in enumerate(songs):
+            if should_stop and should_stop():
+                break
             if on_progress:
                 on_progress(i, song.get("title", ""))
 
@@ -301,8 +332,8 @@ def add_tracks(
 
             dest = root / location
             dest.parent.mkdir(parents=True, exist_ok=True)
+            files_written.append(dest)  # before writing: a partial file is cleaned up too
             dest.write_bytes(audio_bytes)
-            files_written.append(dest)
 
             new_tracks.append(track)
             added.append((song["id"], location))
@@ -312,7 +343,8 @@ def add_tracks(
 
         new_snapshot = replace(lib.snapshot, tracks=tuple(new_tracks))
         updated = _commit(root, lib, wt, new_snapshot, tuple(media_list), False,
-                          artwork=tuple(artwork_assets))
+                          artwork=tuple(artwork_assets), on_commit=on_commit)
+        committed = True
 
         # Commit succeeded — the audio is now on the iPod, so the local cache
         # copies are no longer needed. Keep them on failure so a retry only
@@ -324,9 +356,12 @@ def add_tracks(
 
         return updated, added
 
-    except Exception:
-        for f in files_written:
-            f.unlink(missing_ok=True)
+    except BaseException:
+        # Failure or hard abort (Ctrl+C) before the iTunesDB names these files:
+        # remove them rather than leave orphans.
+        if not committed:
+            for f in files_written:
+                f.unlink(missing_ok=True)
         raise
 
 
@@ -336,6 +371,8 @@ def remove_tracks(
     wt: WriteTarget,
     ipod_track_ids: set[int],
     paths: list[str],
+    *,
+    on_commit: CommitProgress | None = None,
 ) -> IPodLibrary:
     """Remove *ipod_track_ids* from the library and delete their files.
 
@@ -351,7 +388,7 @@ def remove_tracks(
         tracks=tuple(t for t in lib.snapshot.tracks if t.track_id not in ipod_track_ids),
         playlists=new_playlists,
     )
-    updated = _commit(root, lib, wt, new_snapshot, (), True)
+    updated = _commit(root, lib, wt, new_snapshot, (), True, on_commit=on_commit)
     for p in paths:
         if p:
             (root / p).unlink(missing_ok=True)
@@ -401,6 +438,8 @@ def fix_track_metadata(
     wt: WriteTarget,
     desired_songs: list[dict],
     managed: dict,
+    *,
+    on_commit: CommitProgress | None = None,
 ) -> tuple[IPodLibrary, int, int]:
     """Correct compilation flag and track artist on wheelhouse-managed tracks.
 
@@ -466,7 +505,7 @@ def fix_track_metadata(
 
     new_tracks = tuple(_fix(t) for t in lib.snapshot.tracks)
     new_snapshot = replace(lib.snapshot, tracks=new_tracks)
-    updated = _commit(root, lib, wt, new_snapshot, (), False)
+    updated = _commit(root, lib, wt, new_snapshot, (), False, on_commit=on_commit)
     return updated, len(comp_fix_ids), len(artist_fix_ids)
 
 
@@ -479,10 +518,13 @@ def update_artwork(
     all_songs: list[dict],
     *,
     on_progress: Callable[[int, str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    on_commit: CommitProgress | None = None,
 ) -> tuple[IPodLibrary, int]:
     """Fetch and attach cover art for managed tracks that currently have none.
 
-    Returns (updated_library, count_updated).
+    Returns (updated_library, count_updated). Stops early and commits the art
+    fetched so far when *should_stop* returns True.
     """
     songs_by_id = {s["id"]: s for s in all_songs}
     tid_to_nd: dict[int, str] = {
@@ -505,6 +547,8 @@ def update_artwork(
     count = 0
 
     for i, track in enumerate(tracks_needing):
+        if should_stop and should_stop():
+            break
         if on_progress:
             on_progress(i, track.title)
 
@@ -541,7 +585,7 @@ def update_artwork(
 
     new_snapshot = replace(lib.snapshot, tracks=tuple(updated))
     updated_lib = _commit(root, lib, wt, new_snapshot, (), False,
-                          artwork=tuple(artwork_assets))
+                          artwork=tuple(artwork_assets), on_commit=on_commit)
     return updated_lib, count
 
 
@@ -638,10 +682,13 @@ def add_drop_tracks(
     drop_folder: Path,
     *,
     on_progress: Callable[[int, str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    on_commit: CommitProgress | None = None,
 ) -> tuple[IPodLibrary, list[tuple[str, str]]]:
     """Copy drop-folder items onto the iPod and update the iTunes database.
 
-    Returns (updated_library, [(rel_path, ipod_path), ...]).
+    Returns (updated_library, [(rel_path, ipod_path), ...]). Stops early and
+    commits what was copied when *should_stop* returns True.
     """
     occupied = [t.metadata.location for t in lib.snapshot.tracks if t.metadata.location]
     allocator = MusicPathAllocator(
@@ -659,9 +706,12 @@ def add_drop_tracks(
     added: list[tuple[str, str]] = []
     files_written: list[Path] = []
     cover_key_to_art: dict[str, int] = {}
+    committed = False
 
     try:
         for i, item in enumerate(items):
+            if should_stop and should_stop():
+                break
             name = item.rel_path.rsplit("/", 1)[-1]
             if on_progress:
                 on_progress(i, name)
@@ -758,8 +808,8 @@ def add_drop_tracks(
 
             dest = root / location
             dest.parent.mkdir(parents=True, exist_ok=True)
+            files_written.append(dest)  # before writing: a partial file is cleaned up too
             dest.write_bytes(audio_bytes)
-            files_written.append(dest)
 
             new_tracks.append(track)
             added.append((item.rel_path, location))
@@ -769,12 +819,16 @@ def add_drop_tracks(
 
         new_snapshot = replace(lib.snapshot, tracks=tuple(new_tracks))
         updated = _commit(root, lib, wt, new_snapshot, tuple(media_list), False,
-                          artwork=tuple(artwork_assets))
+                          artwork=tuple(artwork_assets), on_commit=on_commit)
+        committed = True
         return updated, added
 
-    except Exception:
-        for f in files_written:
-            f.unlink(missing_ok=True)
+    except BaseException:
+        # Failure or hard abort (Ctrl+C) before the iTunesDB names these files:
+        # remove them rather than leave orphans.
+        if not committed:
+            for f in files_written:
+                f.unlink(missing_ok=True)
         raise
 
 
@@ -787,8 +841,16 @@ def _commit(
     delete_omissions: bool,
     *,
     artwork: tuple[ArtworkAsset, ...] = (),
+    on_commit: CommitProgress | None = None,
 ) -> IPodLibrary:
     from iPodDB.sidecars import PlaybackSidecar, is_playback_sidecar
+
+    def step(key: str) -> None:
+        if on_commit:
+            on_commit(_COMMIT_STEP_INDEX[key], len(_COMMIT_STEPS),
+                      _COMMIT_STEPS[_COMMIT_STEP_INDEX[key]][1])
+
+    step("read")
 
     itunes_dir = root / "iPod_Control" / "iTunes"
     artwork_dir = root / "iPod_Control" / "Artwork"
@@ -819,6 +881,7 @@ def _commit(
             file_inventory = tuple(dep for dep, _ in ithmb)
 
     def _attempt(l: IPodLibrary) -> object:
+        step("plan")
         d = l.begin_draft(new_snapshot, delete_omissions=delete_omissions)
         p = l.analyze(d, wt)
         if p.blocked:
@@ -827,7 +890,7 @@ def _commit(
             media=media, artwork=artwork,
             files=source_files, file_inventory=file_inventory,
             pending_playback_sidecars=False,
-        ))
+        ), progress=step)
 
     result = _attempt(lib)
 
@@ -849,19 +912,23 @@ def _commit(
         errors = [i for i in result.issues if i.severity.value == "error"]
         raise RuntimeError(f"Library preparation failed: {errors}")
 
-    atomic_write(root / "iPod_Control" / "iTunes" / "iTunesDB", result.prepared.itunes)
+    # iTunesDB, ArtworkDB and sidecars must land together: hold off a hard abort.
+    step("write")
+    with interrupt.critical():
+        atomic_write(root / "iPod_Control" / "iTunes" / "iTunesDB", result.prepared.itunes)
 
-    # Write updated artwork files back to the iPod
-    if result.prepared.artwork is not None:
-        artwork_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write(artwork_dir / "ArtworkDB", result.prepared.artwork)
-    for pf in result.prepared.artwork_files:
-        dest = root / pf.relative_path
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        data = pf.data if isinstance(pf.data, bytes) else pf.data.read_at(0, len(pf.data))
-        atomic_write(dest, data)
+        # Write updated artwork files back to the iPod
+        if result.prepared.artwork is not None:
+            artwork_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write(artwork_dir / "ArtworkDB", result.prepared.artwork)
+        for pf in result.prepared.artwork_files:
+            dest = root / pf.relative_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = pf.data if isinstance(pf.data, bytes) else pf.data.read_at(0, len(pf.data))
+            atomic_write(dest, data)
 
-    for f in sidecar_files:
-        f.unlink(missing_ok=True)
+        for f in sidecar_files:
+            f.unlink(missing_ok=True)
+    step("reload")
     from wheelhouse.device import load_library
     return load_library(root, wt)

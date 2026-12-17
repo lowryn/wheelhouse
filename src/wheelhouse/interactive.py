@@ -15,8 +15,9 @@ from wheelhouse import dropfolder as df_mod
 from wheelhouse.state import nd_sig as _nd_sig
 from wheelhouse.config import Config, IPodConfig, append_ipod_to_config, load as load_config
 from wheelhouse.device import MountedIPod, apply_config_overrides, build_write_target, find_ipods, identify, load_library
+from wheelhouse import interrupt
 from wheelhouse.navidrome import NavidromeClient
-from wheelhouse.progress import item_progress
+from wheelhouse.progress import db_write_progress, db_write_reporter, item_progress
 
 console = Console()
 
@@ -136,6 +137,13 @@ def _select_playlists(nd: NavidromeClient, last_playlists: list[str] | None) -> 
     return selected
 
 
+def _announce_stop() -> None:
+    console.print(
+        "\n[yellow]Stopping after the current item — saving progress. "
+        "Press Ctrl+C again to abort.[/yellow]"
+    )
+
+
 def _do_sync(
     target: MountedIPod,
     ipod_cfg: IPodConfig,
@@ -143,6 +151,8 @@ def _do_sync(
     nd: NavidromeClient,
     selected_playlists: list[str] | None,
     skip_drop: bool = False,
+    *,
+    stop: interrupt.Stop,
 ) -> str:
     """
     Core sync: scrobble → plan → confirm → execute.
@@ -287,6 +297,8 @@ def _do_sync(
             db.close()
             return "back"
 
+    stop.arm()  # from here, Ctrl+C means: finish the current item, save, stop
+
     # ── 1. Add Navidrome tracks ───────────────────────────────────────────────
     newly_added: list[tuple[str, str]] = []
     if to_add_ids:
@@ -301,7 +313,8 @@ def _do_sync(
 
             lib, newly_added = writer.add_tracks(
                 target.root, lib, wt, profile, nd, songs_to_add,
-                on_progress=_progress, cache_dir=cfg.cache_dir,
+                on_progress=_progress, cache_dir=cfg.cache_dir, should_stop=stop,
+                on_commit=db_write_reporter(prog, task),
             )
             prog.update(task, completed=len(songs_to_add), description="[green]Done[/green]")
 
@@ -323,8 +336,10 @@ def _do_sync(
                     source_sig=_nd_sig(desired_by_id[nd_id]),
                 )
 
+    db.commit()
+
     # ── 1b. Update tracks whose metadata/file changed ────────────────────────
-    if to_update_ids:
+    if to_update_ids and not stop():
         songs_to_update = [desired_by_id[nd_id] for nd_id in sorted(to_update_ids)]
         console.print(f"\nUpdating {len(songs_to_update)} tracks…")
 
@@ -336,7 +351,8 @@ def _do_sync(
 
             lib, update_added = writer.add_tracks(
                 target.root, lib, wt, profile, nd, songs_to_update,
-                on_progress=_upd_progress, cache_dir=cfg.cache_dir,
+                on_progress=_upd_progress, cache_dir=cfg.cache_dir, should_stop=stop,
+                on_commit=db_write_reporter(prog, task),
             )
             prog.update(task, completed=len(songs_to_update), description="[green]Done[/green]")
 
@@ -358,6 +374,8 @@ def _do_sync(
                     source_sig=_nd_sig(desired_by_id[nd_id]),
                 )
 
+    db.commit()
+
     # ── 2. Add drop folder tracks ─────────────────────────────────────────────
     for rel_path in drop_stale:
         stale_ipod_path = drop_managed[rel_path].ipod_path
@@ -365,7 +383,7 @@ def _do_sync(
             stale_file = target.root / stale_ipod_path
             stale_file.unlink(missing_ok=True)
 
-    if drop_to_add:
+    if drop_to_add and not stop():
         console.print(f"\nAdding {len(drop_to_add)} tracks from drop folder…")
 
         with item_progress("item") as prog:
@@ -376,7 +394,8 @@ def _do_sync(
 
             lib, drop_added = writer.add_drop_tracks(
                 target.root, lib, wt, profile, drop_to_add, cfg.drop_folder,
-                on_progress=_drop_prog,
+                on_progress=_drop_prog, should_stop=stop,
+                on_commit=db_write_reporter(prog, task),
             )
             prog.update(task, completed=len(drop_to_add), description="[green]Done[/green]")
 
@@ -395,33 +414,42 @@ def _do_sync(
                     adopted_at=drop_ts,
                 )
 
+    db.commit()
+
     # ── 3. Remove tracks ──────────────────────────────────────────────────────
     remove_tids = {t.track_id for t in lib.snapshot.tracks} - keep_tids
-    if remove_tids:
+    if remove_tids and not stop():
         remove_paths = [
             t.metadata.location
             for t in lib.snapshot.tracks
             if t.track_id in remove_tids
         ]
         console.print(f"\nRemoving {len(remove_tids)} tracks…")
-        lib = writer.remove_tracks(target.root, lib, wt, remove_tids, remove_paths)
+        with db_write_progress() as on_commit:
+            lib = writer.remove_tracks(target.root, lib, wt, remove_tids, remove_paths,
+                                       on_commit=on_commit)
         for nd_id in managed_to_drop:
             state_mod.remove_item(db, target.serial, nd_id)
         for rel_path in drop_to_remove:
             state_mod.remove_drop_item(db, target.serial, rel_path)
         console.print("  Done.")
 
+    db.commit()
+
     # ── 4. Fix metadata on tracks written before current conventions ────────
-    lib, comp_fixes, artist_fixes = writer.fix_track_metadata(
-        target.root, lib, wt, desired_songs, managed
-    )
-    if comp_fixes or artist_fixes:
-        console.print(f"\nFixed metadata: {comp_fixes} compilation flags, {artist_fixes} track artists.")
+    comp_fixes = artist_fixes = 0
+    if not stop():
+        with db_write_progress() as on_commit:
+            lib, comp_fixes, artist_fixes = writer.fix_track_metadata(
+                target.root, lib, wt, desired_songs, managed, on_commit=on_commit,
+            )
+        if comp_fixes or artist_fixes:
+            console.print(f"\nFixed metadata: {comp_fixes} compilation flags, {artist_fixes} track artists.")
 
     # ── 5. Update artwork for tracks missing it ───────────────────────────────
     managed = state_mod.get_managed(db, target.serial)
     tracks_no_art = sum(1 for t in lib.snapshot.tracks if t.artwork_id == 0)
-    if tracks_no_art and managed:
+    if tracks_no_art and managed and not stop():
         console.print(f"\nUpdating artwork ({tracks_no_art} tracks without)…")
         with item_progress() as prog:
             task = prog.add_task("Artwork", total=tracks_no_art)
@@ -431,7 +459,8 @@ def _do_sync(
 
             lib, art_count = writer.update_artwork(
                 target.root, lib, wt, nd, managed, all_songs,
-                on_progress=_art_prog,
+                on_progress=_art_prog, should_stop=stop,
+                on_commit=db_write_reporter(prog, task),
             )
             prog.update(task, completed=tracks_no_art, description="[green]Done[/green]")
 
@@ -440,7 +469,7 @@ def _do_sync(
 
     # ── 6. Sync notes ─────────────────────────────────────────────────────────
     notes_added = notes_removed = 0
-    if not skip_drop:
+    if not skip_drop and not stop():
         notes_added, notes_removed = writer.sync_notes(target.root, cfg.drop_folder)
         if notes_added or notes_removed:
             console.print(f"\nNotes: {notes_added} updated, {notes_removed} removed.")
@@ -470,9 +499,12 @@ def _do_sync(
         or comp_fixes or artist_fixes or notes_added or notes_removed
         or (tracks_no_art and managed)
     )
-    console.print(
-        "\n[green]Sync complete.[/green]" if any_work else "[dim]Up to date.[/dim]"
-    )
+    if stop():
+        console.print("\n[yellow]Stopped early — progress saved. Sync again to carry on.[/yellow]")
+    else:
+        console.print(
+            "\n[green]Sync complete.[/green]" if any_work else "[dim]Up to date.[/dim]"
+        )
     return "done"
 
 
@@ -683,7 +715,11 @@ def run() -> None:
                     ).ask()
                     if include_drop is None:
                         break
-                    result = _do_sync(target, ipod_cfg, cfg, nd, selected, skip_drop=not include_drop)
+                    with interrupt.graceful(_announce_stop) as stop:
+                        result = _do_sync(
+                            target, ipod_cfg, cfg, nd, selected,
+                            skip_drop=not include_drop, stop=stop,
+                        )
                     if result == "quit":
                         return
                     if result == "back":

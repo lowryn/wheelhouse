@@ -9,7 +9,7 @@ from pathlib import Path
 import click
 
 from wheelhouse.device import MountedIPod, apply_config_overrides, find_ipods, identify
-from wheelhouse.progress import item_progress
+from wheelhouse.progress import db_write_progress, db_write_reporter, item_progress
 
 logging.getLogger("iPodDB").setLevel(logging.ERROR)
 
@@ -182,7 +182,21 @@ from wheelhouse.state import nd_sig as _nd_sig
               help="Skip the drop folder (audiobooks, videos, notes).")
 @click.argument("serial", required=False)
 def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> None:
-    """Sync an iPod: scrobble plays, add missing tracks, remove unwanted tracks."""
+    """Sync an iPod: scrobble plays, add missing tracks, remove unwanted tracks.
+
+    Ctrl+C once stops cleanly after the current item, saving progress; twice aborts.
+    """
+    from wheelhouse import interrupt
+
+    def _announce_stop() -> None:
+        click.echo("\nStopping after the current item — saving progress. "
+                   "Press Ctrl+C again to abort.", err=True)
+
+    with interrupt.graceful(_announce_stop) as stop:
+        _run_sync(serial, dry_run, eject, skip_drop, stop)
+
+
+def _run_sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool, stop) -> None:
     from wheelhouse.config import load
     from wheelhouse.device import load_library, build_write_target
     from wheelhouse.navidrome import NavidromeClient
@@ -347,6 +361,8 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
         db.close()
         return
 
+    stop.arm()  # from here, Ctrl+C means: finish the current item, save, stop
+
     # ── 1. Add Navidrome tracks ───────────────────────────────────────────
     newly_added: list[tuple[str, str]] = []
     if to_add_ids:
@@ -362,7 +378,8 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
 
             lib, newly_added = writer.add_tracks(
                 target.root, lib, wt, profile, nd, songs_to_add,
-                on_progress=_progress, cache_dir=cfg.cache_dir,
+                on_progress=_progress, cache_dir=cfg.cache_dir, should_stop=stop,
+                on_commit=db_write_reporter(prog, task),
             )
             prog.update(task, completed=len(songs_to_add),
                         description="[green]Done[/green]")
@@ -385,8 +402,10 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
                     source_sig=_nd_sig(desired_by_id[nd_id]),
                 )
 
+    db.commit()
+
     # ── 1b. Update tracks whose metadata/file changed ────────────────────
-    if to_update_ids:
+    if to_update_ids and not stop():
         songs_to_update = [desired_by_id[nd_id] for nd_id in sorted(to_update_ids)]
         click.echo(f"\nUpdating {len(songs_to_update)} tracks…")
 
@@ -399,7 +418,8 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
 
             lib, update_added = writer.add_tracks(
                 target.root, lib, wt, profile, nd, songs_to_update,
-                on_progress=_upd_progress, cache_dir=cfg.cache_dir,
+                on_progress=_upd_progress, cache_dir=cfg.cache_dir, should_stop=stop,
+                on_commit=db_write_reporter(prog, task),
             )
             prog.update(task, completed=len(songs_to_update),
                         description="[green]Done[/green]")
@@ -422,6 +442,8 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
                     source_sig=_nd_sig(desired_by_id[nd_id]),
                 )
 
+    db.commit()
+
     # ── 2. Add drop folder tracks ─────────────────────────────────────────
     for rel_path in drop_stale:
         stale_ipod_path = drop_managed[rel_path].ipod_path
@@ -429,7 +451,7 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
             stale_file = target.root / stale_ipod_path
             stale_file.unlink(missing_ok=True)
 
-    if drop_to_add:
+    if drop_to_add and not stop():
         click.echo(f"\nAdding {len(drop_to_add)} tracks from drop folder…")
 
         with item_progress("item") as prog:
@@ -441,7 +463,8 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
 
             lib, drop_added = writer.add_drop_tracks(
                 target.root, lib, wt, profile, drop_to_add, cfg.drop_folder,
-                on_progress=_drop_prog,
+                on_progress=_drop_prog, should_stop=stop,
+                on_commit=db_write_reporter(prog, task),
             )
             prog.update(task, completed=len(drop_to_add),
                         description="[green]Done[/green]")
@@ -461,33 +484,42 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
                     adopted_at=drop_ts,
                 )
 
+    db.commit()
+
     # ── 3. Remove everything not in keep_tids ────────────────────────────
     remove_tids = {t.track_id for t in lib.snapshot.tracks} - keep_tids
-    if remove_tids:
+    if remove_tids and not stop():
         remove_paths = [
             t.metadata.location
             for t in lib.snapshot.tracks
             if t.track_id in remove_tids
         ]
         click.echo(f"\nRemoving {len(remove_tids)} tracks…")
-        lib = writer.remove_tracks(target.root, lib, wt, remove_tids, remove_paths)
+        with db_write_progress() as on_commit:
+            lib = writer.remove_tracks(target.root, lib, wt, remove_tids, remove_paths,
+                                       on_commit=on_commit)
         for nd_id in managed_to_drop:
             state_mod.remove_item(db, target.serial, nd_id)
         for rel_path in drop_to_remove:
             state_mod.remove_drop_item(db, target.serial, rel_path)
         click.echo("  Done.")
 
+    db.commit()
+
     # ── 4. Fix metadata on tracks written before current conventions ────
-    lib, comp_fixes, artist_fixes = writer.fix_track_metadata(
-        target.root, lib, wt, desired_songs, managed
-    )
-    if comp_fixes or artist_fixes:
-        click.echo(f"\nFixed metadata: {comp_fixes} compilation flags, {artist_fixes} track artists.")
+    comp_fixes = artist_fixes = 0
+    if not stop():
+        with db_write_progress() as on_commit:
+            lib, comp_fixes, artist_fixes = writer.fix_track_metadata(
+                target.root, lib, wt, desired_songs, managed, on_commit=on_commit,
+            )
+        if comp_fixes or artist_fixes:
+            click.echo(f"\nFixed metadata: {comp_fixes} compilation flags, {artist_fixes} track artists.")
 
     # ── 5. Update artwork for tracks missing it ───────────────────────────
     managed = state_mod.get_managed(db, target.serial)
     tracks_no_art = sum(1 for t in lib.snapshot.tracks if t.artwork_id == 0)
-    if tracks_no_art and managed:
+    if tracks_no_art and managed and not stop():
         click.echo(f"\nUpdating artwork ({tracks_no_art} tracks without)…")
         with item_progress() as prog:
             task = prog.add_task("Artwork", total=tracks_no_art)
@@ -498,7 +530,8 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
 
             lib, art_count = writer.update_artwork(
                 target.root, lib, wt, nd, managed, all_songs,
-                on_progress=_art_prog,
+                on_progress=_art_prog, should_stop=stop,
+                on_commit=db_write_reporter(prog, task),
             )
             prog.update(task, completed=tracks_no_art,
                         description="[green]Done[/green]")
@@ -508,7 +541,7 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
 
     # ── 6. Sync notes ────────────────────────────────────────────────────
     notes_added = notes_removed = 0
-    if not skip_drop:
+    if not skip_drop and not stop():
         notes_added, notes_removed = writer.sync_notes(target.root, cfg.drop_folder)
         if notes_added or notes_removed:
             click.echo(f"\nNotes: {notes_added} updated, {notes_removed} removed.")
@@ -536,7 +569,10 @@ def sync(serial: str | None, dry_run: bool, eject: bool, skip_drop: bool) -> Non
         or comp_fixes or artist_fixes or notes_added or notes_removed
         or (tracks_no_art and managed)
     )
-    click.echo("\nSync complete." if any_work else "Up to date.")
+    if stop():
+        click.echo("\nStopped early — progress saved. Sync again to carry on.")
+    else:
+        click.echo("\nSync complete." if any_work else "Up to date.")
 
     if eject:
         import subprocess
